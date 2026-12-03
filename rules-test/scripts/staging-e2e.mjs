@@ -19,6 +19,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+import { StorageCleanup, targetFromWebConfig } from './_staging-guard.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, '.local-test-accounts.staging.json');
 const PROJECT = 'rocklab-athletics-staging';
@@ -30,6 +32,14 @@ const IDS = {
   entry: 'qa-entry', entryOther: 'qa-entry-other',
   player: 'qa-player', event: 'qa-event',
 };
+
+/// Set once the target is validated; cleanup only names objects this run created.
+let cleanup = null;
+
+async function finishCleanup() {
+  if (!cleanup) return true;
+  return (await cleanup.finish()).ok;
+}
 
 const ACCOUNTS = [
   { key: 'ad', email: 'qa-ad@rocklab.test', role: 'ad', name: 'QA Athletic Director' },
@@ -107,6 +117,10 @@ async function upload(idToken, bucket, objectName, text) {
     `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodeURIComponent(objectName)}&uploadType=media`,
     { method: 'POST', headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/pdf' }, body: text },
   );
+  if (res.status === 200) {
+    const body = await res.json().catch(() => ({}));
+    cleanup?.claim(objectName, body.generation);
+  }
   return res.status;
 }
 
@@ -120,11 +134,16 @@ function record(group, name, status, expect) {
 async function main() {
   if (!fs.existsSync(WEB_CONFIG)) {
     console.log(`NOT RUN: ${WEB_CONFIG} is missing (staging web config). Nothing was tested.`);
-    process.exit(2);
+    return 2;
   }
   const web = JSON.parse(fs.readFileSync(WEB_CONFIG, 'utf8'));
-  const bucket = web.storageBucket || `${PROJECT}.firebasestorage.app`;
+  // The config's own identity is checked first, against the config's own project id and
+  // bucket: a production or mismatched config stops here, before the CLI credential is read
+  // and before any request is sent.
+  const target = targetFromWebConfig(web);
   const op = operatorToken();
+  const bucket = target.bucket;
+  cleanup = new StorageCleanup({ bucket, token: op });
 
   // 1. Accounts
   const creds = fs.existsSync(MANIFEST) ? JSON.parse(fs.readFileSync(MANIFEST, 'utf8')) : { accounts: {} };
@@ -226,10 +245,16 @@ async function main() {
     console.log('FAILED:');
     for (const f of failed) console.log(`  [${f.group}] ${f.name} -> ${f.status} (expected ${f.expect})`);
   }
-  process.exit(failed.length === 0 ? 0 : 1);
+  return failed.length === 0 ? 0 : 1;
 }
 
-main().catch((err) => {
-  console.error('staging run error:', err.message);
-  process.exit(1);
-});
+main()
+  .then(async (code) => {
+    const clean = await finishCleanup();
+    process.exitCode = clean ? code : (code || 1);
+  })
+  .catch(async (err) => {
+    console.error(`${err.name === 'UnsafeTargetError' ? 'REFUSED' : 'staging run error'}: ${err.message}`);
+    const clean = await finishCleanup();
+    process.exit(clean ? (err.name === 'UnsafeTargetError' ? 2 : 1) : 1);
+  });

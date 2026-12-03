@@ -9,8 +9,11 @@
  * vs 403 is the signal, not 200.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { assertStagingManifest, StorageCleanup } from './_staging-guard.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, '.local-test-accounts.staging.json');
@@ -18,6 +21,19 @@ const P = 'rocklab-athletics-staging';
 const FS = `https://firestore.googleapis.com/v1/projects/${P}/databases/(default)/documents`;
 const rows = [];
 const note = (n, ok, d) => { rows.push({ n, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}  ${d}`); };
+
+/// Set once the manifest is validated; cleanup only names objects this run created.
+let cleanup = null;
+
+async function finishCleanup() {
+  if (!cleanup) return true;
+  return (await cleanup.finish()).ok;
+}
+
+/// The CLI's own credential, used only to delete the objects this run created.
+function operatorToken() {
+  return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.config/configstore/firebase-tools.json'), 'utf8')).tokens.access_token;
+}
 
 async function signIn(m, key) {
   const a = m.accounts[key];
@@ -36,9 +52,11 @@ const storage = (m, tok, name) => fetch(
 const list = (tok, p) => fetch(`${FS}/${p}?pageSize=300`, { headers: { Authorization: `Bearer ${tok}` } }).then((r) => r.json());
 
 async function main() {
-  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest'); process.exit(2); }
+  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest'); return 2; }
   const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
-  if (m.project !== P) { console.log(`REFUSED: manifest is for ${m.project}`); process.exit(2); }
+  if (m.project !== P) { console.log(`REFUSED: manifest is for ${m.project}`); return 2; }
+  const target = assertStagingManifest(m);
+  cleanup = new StorageCleanup({ bucket: target.bucket, token: operatorToken() });
 
   const ad = await signIn(m, 'ad');
   const ad2 = await signIn(m, 'ad2');
@@ -95,6 +113,8 @@ async function main() {
     } }),
   }).then((r) => r.json());
   const paperworkPath = up.result?.objectPath;
+  // The callable created this object on this run's behalf; it is ours to remove again.
+  cleanup.claim(up.result?.objectPath, up.result?.generation);
   const docName = paperworkPath ? paperworkPath.split('/documents/')[1] : '';
   if (docName) {
     const guardOwn = await storage(m, parent.idToken, `teams/qa-team/roster/qa-entry/documents/${docName}`);
@@ -112,7 +132,16 @@ async function main() {
 
   const failed = rows.filter((r) => !r.ok);
   console.log(`\n${rows.length - failed.length}/${rows.length} ownership scenarios behaved as required.`);
-  process.exit(failed.length ? 1 : 0);
+  return failed.length ? 1 : 0;
 }
 
-main().catch((e) => { console.error('scenario harness error:', e.message); process.exit(1); });
+main()
+  .then(async (code) => {
+    const clean = await finishCleanup();
+    process.exitCode = clean ? code : (code || 1);
+  })
+  .catch(async (err) => {
+    console.error(`${err.name === 'UnsafeTargetError' ? 'REFUSED' : 'scenario harness error'}: ${err.message}`);
+    const clean = await finishCleanup();
+    process.exit(clean ? (err.name === 'UnsafeTargetError' ? 2 : 1) : 1);
+  });

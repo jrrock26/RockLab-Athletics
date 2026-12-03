@@ -2,7 +2,7 @@
 /**
  * Controlled create-versus-update test for Storage rules.
  *
- *   node rules-test/scripts/storage-create-vs-update.mjs [--bucket <name>]
+ *   node rules-test/scripts/storage-create-vs-update.mjs [--bucket <name>] [--project <id>]
  *
  * WHY THIS IS A SEPARATE SCRIPT: the Storage emulator cannot tell the two cases
  * apart. It reports every upload as `create`, including the one that overwrites an
@@ -13,18 +13,36 @@
  *
  * cannot be exercised locally -- the guardian's overwrite is evaluated as a create
  * and passes. The distinction only exists against a real bucket. So this script must
- * run against a staging project or a canary deploy, never as the reason to deploy.
+ * run against the staging project, never as the reason to deploy.
  *
- * The check it performs is exactly that pair, with the strongest available actor:
- * a guardian uploads a roster document (create: allowed), then uploads over the same
- * path again (update: must be denied). If the second upload succeeds, the rules do
- * not distinguish the cases and the candidate rules are wrong.
+ * SAFETY (this used to default to the PRODUCTION bucket, which was unsafe):
+ *   - The target is staging or nothing happens. The project defaults to
+ *     `rocklab-athletics-staging` and the bucket to
+ *     `rocklab-athletics-staging.firebasestorage.app`; both are checked BEFORE any
+ *     credential is read or any request is sent.
+ *   - The production project id and the production bucket name are rejected outright,
+ *     as is any bucket that does not belong to the staging project. There is no
+ *     fallback: a typo in an override stops the run instead of aiming it elsewhere.
+ *   - The object path carries a per-execution run id, so a run can never collide with
+ *     (or clean up) an object from an earlier one.
+ *   - The exact object this run created is deleted in a `finally` block, with
+ *     `ifGenerationMatch`, whatever happens to the assertions. Nothing else is touched.
  *
  * Credentials come from .local-test-accounts.json; nothing is printed.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import {
+  STAGING_BUCKET,
+  STAGING_PROJECT,
+  StorageCleanup,
+  UnsafeTargetError,
+  assertStagingTarget,
+  claimCreated,
+} from './_staging-guard.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.resolve(ROOT, (() => {
@@ -36,16 +54,25 @@ const arg = (name, fallback) => {
   const i = process.argv.indexOf(name);
   return i !== -1 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 };
-const BUCKET = arg('--bucket', process.env.FIREBASE_STORAGE_BUCKET || 'rocklab-athletics.firebasestorage.app');
-const PROJECT = 'rocklab-athletics';
 
-function apiKey() {
+const PROJECT = arg('--project', process.env.ROCKLAB_STORAGE_PROJECT || STAGING_PROJECT);
+const BUCKET = arg('--bucket', process.env.ROCKLAB_STORAGE_BUCKET || STAGING_BUCKET);
+
+/// Set once the target is validated: cleanup may only ever name what this run created.
+let cleanup = null;
+
+/// The CLI's own credential. Used only to delete the object this script created.
+function operatorToken() {
+  return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.config/configstore/firebase-tools.json'), 'utf8')).tokens.access_token;
+}
+
+async function apiKey() {
   if (process.env.FIREBASE_API_KEY) return process.env.FIREBASE_API_KEY;
   // A staging manifest records the project's own web API key; use it before any .env,
   // so a staging run can never pick up the production key by accident.
   if (fs.existsSync(MANIFEST)) {
     const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
-    if (m.project && m.project !== 'rocklab-athletics' && m.apiKey) return m.apiKey;
+    if (m.apiKey && m.project === PROJECT) return m.apiKey;
   }
   for (const file of ['.env.local', '.env.production', '.env']) {
     const p = path.join(ROOT, 'web', file);
@@ -67,7 +94,8 @@ async function signIn(key, email, password) {
   return body.idToken;
 }
 
-/// Returns the HTTP status of one upload to the given object name.
+/// One upload. Returns the HTTP status and, when the bucket accepted it, the generation,
+/// so cleanup can delete exactly the object this execution created.
 async function upload(token, objectName, contents) {
   const res = await fetch(
     `https://firebasestorage.googleapis.com/v0/b/${BUCKET}/o?name=${encodeURIComponent(objectName)}&uploadType=media`,
@@ -77,50 +105,84 @@ async function upload(token, objectName, contents) {
       body: contents,
     },
   );
-  return res.status;
+  if (res.status !== 200) return { status: res.status, generation: '' };
+  const body = await res.json().catch(() => ({}));
+  return { status: 200, generation: body.generation || '' };
+}
+
+/// A path no other execution can name: timestamp, pid and random suffix.
+function uniqueObjectName() {
+  const runId = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  return `teams/qa-team/roster/qa-entry/documents/probe-create-update-${runId}.pdf`;
 }
 
 async function main() {
+  // Identity is asserted before anything else: no manifest, no key, no request.
+  const target = assertStagingTarget(PROJECT, BUCKET);
+  console.log(`bucket: ${target.bucket}   project: ${target.projectId}`);
+
   if (!fs.existsSync(MANIFEST)) {
     console.log('NOT RUN: .local-test-accounts.json is missing. Nothing was tested.');
-    process.exit(2);
+    return 2;
   }
-  const key = apiKey();
+  const key = await apiKey();
   if (!key) {
     console.log('NOT RUN: no Firebase web API key available. Nothing was tested.');
-    process.exit(2);
+    return 2;
   }
+
+  cleanup = new StorageCleanup({ bucket: target.bucket, token: operatorToken() });
 
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
   const parent = manifest.accounts.parent;
   const token = await signIn(key, parent.email, parent.password);
-  console.log(`bucket: ${BUCKET}`);
   console.log('acting as: the QA guardian\n');
 
-  const objectName = `teams/qa-team/roster/qa-entry/documents/probe-${Date.now()}.pdf`;
+  const objectName = uniqueObjectName();
+  console.log(`object under test: ${objectName}\n`);
+  let exitCode = 1;
 
-  const created = await upload(token, objectName, 'first version');
-  const createdOk = created === 200;
-  console.log(`${createdOk ? 'PASS' : 'FAIL'}  guardian CREATE roster document      (HTTP ${created}, expected 200)`);
+  try {
+    const created = await upload(token, objectName, 'first version');
+    // Only a create that returned 200 registered an object; a denial created nothing and
+    // must not leave a path that cleanup could delete.
+    claimCreated(cleanup, objectName, created.status, created.generation);
+    const createdOk = created.status === 200;
+    console.log(`${createdOk ? 'PASS' : 'FAIL'}  guardian CREATE roster document      (HTTP ${created.status}, expected 200)`);
 
-  const overwritten = await upload(token, objectName, 'second version');
-  const updateDenied = overwritten === 403;
-  console.log(`${updateDenied ? 'PASS' : 'FAIL'}  guardian UPDATE same object          (HTTP ${overwritten}, expected 403)`);
+    const overwritten = await upload(token, objectName, 'second version');
+    const updateDenied = overwritten.status === 403;
+    console.log(`${updateDenied ? 'PASS' : 'FAIL'}  guardian UPDATE same object          (HTTP ${overwritten.status}, expected 403)`);
 
-  if (created === 200 && overwritten === 200) {
-    console.log('\nRESULT: the bucket treats both writes the same way — the candidate rules do not');
-    console.log('        distinguish create from update on this path. Do not deploy storage.rules.');
-    process.exit(1);
+    if (created.status === 200 && overwritten.status === 200) {
+      console.log('\nRESULT: the bucket treats both writes the same way — the candidate rules do not');
+      console.log('        distinguish create from update on this path. Do not deploy storage.rules.');
+      exitCode = 1;
+    } else if (!createdOk) {
+      console.log('\nRESULT: the create itself was denied; check the fixture path and membership first.');
+      exitCode = 1;
+    } else {
+      console.log('\nRESULT: create and update are distinguished as the candidate rules intend.');
+      exitCode = updateDenied ? 0 : 1;
+    }
+  } finally {
+    // Runs on every path, including a thrown sign-in/upload error: the object this run
+    // created is removed, and nothing else is.
+    const result = await cleanup.finish();
+    if (!result.ok) {
+      console.log(`CLEANUP FAILED: ${result.failed.length} object(s) could not be removed — see above.`);
+      exitCode = 1;
+    } else if (result.deleted.length + result.alreadyAbsent.length > 0) {
+      console.log(`cleanup: removed ${result.deleted.length + result.alreadyAbsent.length} test object.`);
+    }
   }
-  if (!createdOk) {
-    console.log('\nRESULT: the create itself was denied; check the fixture path and membership first.');
-    process.exit(1);
-  }
-  console.log('\nRESULT: create and update are distinguished as the candidate rules intend.');
-  process.exit(updateDenied ? 0 : 1);
+
+  return exitCode;
 }
 
-main().catch((err) => {
-  console.error('probe error:', err.message);
-  process.exit(1);
-});
+main()
+  .then((code) => { process.exitCode = code; })
+  .catch((err) => {
+    console.error(`${err.name === 'UnsafeTargetError' ? 'REFUSED' : 'probe error'}: ${err.message}`);
+    process.exitCode = err instanceof UnsafeTargetError ? 2 : 1;
+  });

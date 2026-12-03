@@ -9,8 +9,11 @@
  * is a live call to the deployed function.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { assertStagingManifest, StorageCleanup } from './_staging-guard.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, '.local-test-accounts.staging.json');
@@ -21,6 +24,20 @@ const rows = [];
 const note = (n, ok, d) => { rows.push({ n, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}  ${d}`); };
 
 const PDF = Buffer.concat([Buffer.from('%PDF-1.4 '), Buffer.alloc(64, 0x20)]);
+
+/// Set once the manifest is validated. Cleanup only ever names objects THIS run created,
+/// each deleted by exact path at the generation it was created.
+let cleanup = null;
+
+async function finishCleanup() {
+  if (!cleanup) return true;
+  return (await cleanup.finish()).ok;
+}
+
+/// The CLI's own credential, used only to delete the objects this run created.
+function operatorToken() {
+  return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.config/configstore/firebase-tools.json'), 'utf8')).tokens.access_token;
+}
 
 async function signIn(m, key) {
   const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${m.apiKey}`, {
@@ -47,9 +64,11 @@ const read = (m, tok, name) => fetch(
 ).then((r) => r.status);
 
 async function main() {
-  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest'); process.exit(2); }
+  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest'); return 2; }
   const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
-  if (m.project !== PROJECT) { console.log(`REFUSED: manifest is for ${m.project}`); process.exit(2); }
+  if (m.project !== PROJECT) { console.log(`REFUSED: manifest is for ${m.project}`); return 2; }
+  const target = assertStagingManifest(m);
+  cleanup = new StorageCleanup({ bucket: target.bucket, token: operatorToken() });
   const parent = await signIn(m, 'parent');
   const ad2 = await signIn(m, 'ad2');
   const coach = await signIn(m, 'coach');
@@ -64,6 +83,7 @@ async function main() {
   note('authenticated guardian uploads a new document', ok.status === 200 && ok.result?.objectPath,
     `HTTP ${ok.status}, generation ${ok.result?.generation}`);
   const objectPath = ok.result?.objectPath;
+  cleanup.claim(ok.result?.objectPath, ok.result?.generation);
 
   // 2. Duplicate request (same path, second time).
   const dup = await call(parent.idToken, { ...base, fileName: `server-${stamp}.pdf` });
@@ -81,6 +101,7 @@ async function main() {
   ]);
   const won = [a, b].filter((r) => r.status === 200).length;
   const lost = [a, b].filter((r) => r.error?.status === 'ALREADY_EXISTS').length;
+  for (const r of [a, b]) if (r.status === 200) cleanup.claim(r.result?.objectPath, r.result?.generation);
   note('concurrent uploads create exactly one object', won === 1 && lost === 1, `${won} created, ${lost} rejected`);
 
   // 5. Identity at upload time.
@@ -127,7 +148,16 @@ async function main() {
 
   const failed = rows.filter((r) => !r.ok);
   console.log(`\n${rows.length - failed.length}/${rows.length} server-mediated upload cases behaved as required.`);
-  process.exit(failed.length ? 1 : 0);
+  return failed.length ? 1 : 0;
 }
 
-main().catch((e) => { console.error('upload harness error:', e.message); process.exit(1); });
+main()
+  .then(async (code) => {
+    const clean = await finishCleanup();
+    process.exitCode = clean ? code : (code || 1);
+  })
+  .catch(async (err) => {
+    console.error(`${err.name === 'UnsafeTargetError' ? 'REFUSED' : 'upload harness error'}: ${err.message}`);
+    const clean = await finishCleanup();
+    process.exit(clean ? (err.name === 'UnsafeTargetError' ? 2 : 1) : 1);
+  });

@@ -14,12 +14,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { assertStagingManifest, StorageCleanup } from './_staging-guard.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, '.local-test-accounts.staging.json');
 const PROJECT = 'rocklab-athletics-staging';
 const FS = `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents`;
 
 const rows = [];
+
+/// Set once the manifest is validated; cleanup only names objects this run created.
+let cleanup = null;
+
+async function finishCleanup() {
+  if (!cleanup) return true;
+  return (await cleanup.finish()).ok;
+}
+
 const log = (area, name, status, expect) => {
   const ok = status === expect;
   rows.push({ area, name, status, expect, ok });
@@ -52,10 +63,15 @@ async function signIn(key, email, password) {
 
 const b = (bucket) => `https://firebasestorage.googleapis.com/v0/b/${bucket}/o`;
 
-function upload(token, bucket, name, body, contentType) {
-  return fetch(`${b(bucket)}?name=${encodeURIComponent(name)}&uploadType=media`, {
+async function upload(token, bucket, name, body, contentType) {
+  const r = await fetch(`${b(bucket)}?name=${encodeURIComponent(name)}&uploadType=media`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': contentType }, body,
-  }).then((r) => r.status);
+  });
+  if (r.status === 200) {
+    const json = await r.json().catch(() => ({}));
+    cleanup?.claim(name, json.generation);
+  }
+  return r.status;
 }
 function read(token, bucket, name) {
   return fetch(`${b(bucket)}/${encodeURIComponent(name)}?alt=media`, { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.status);
@@ -65,10 +81,11 @@ function remove(token, bucket, name) {
 }
 
 async function main() {
-  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest.'); process.exit(2); }
+  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest.'); return 2; }
   const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
-  if (m.project !== PROJECT) { console.log(`REFUSED: manifest project is ${m.project}, not ${PROJECT}.`); process.exit(2); }
-  const bucket = m.bucket;
+  if (m.project !== PROJECT) { console.log(`REFUSED: manifest project is ${m.project}, not ${PROJECT}.`); return 2; }
+  const target = assertStagingManifest(m);
+  const bucket = target.bucket;
   const t = {};
   for (const [k, v] of Object.entries(m.accounts)) t[k] = await signIn(m.apiKey, v.email, v.password);
   console.log(`bucket: ${bucket}`);
@@ -76,6 +93,7 @@ async function main() {
 
   // An unowned team: no schoolId, no members. Nothing may reach it.
   const op = operator();
+  cleanup = new StorageCleanup({ bucket, token: op });
   await seed(op, 'teams/qa-team-unowned', { name: { stringValue: 'QA Unowned Team' }, sportId: { stringValue: 'basketball' }, isQaFixture: { booleanValue: true } });
 
   const png = 'image/png', pdf = 'application/pdf', jpg = 'image/jpeg', mp4 = 'video/mp4';
@@ -147,7 +165,16 @@ async function main() {
   const failed = rows.filter((r) => !r.ok);
   console.log(`\n${rows.length - failed.length}/${rows.length} staging Storage checks behaved as required.`);
   if (failed.length) for (const f of failed) console.log(`  FAILED [${f.area}] ${f.name} -> ${f.status} (expected ${f.expect})`);
-  process.exit(failed.length ? 1 : 0);
+  return failed.length ? 1 : 0;
 }
 
-main().catch((e) => { console.error('matrix error:', e.message); process.exit(1); });
+main()
+  .then(async (code) => {
+    const clean = await finishCleanup();
+    process.exitCode = clean ? code : (code || 1);
+  })
+  .catch(async (err) => {
+    console.error(`${err.name === 'UnsafeTargetError' ? 'REFUSED' : 'matrix error'}: ${err.message}`);
+    const clean = await finishCleanup();
+    process.exit(clean ? (err.name === 'UnsafeTargetError' ? 2 : 1) : 1);
+  });

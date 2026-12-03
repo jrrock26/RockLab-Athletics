@@ -18,12 +18,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { assertStagingManifest, StorageCleanup } from './_staging-guard.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, '.local-test-accounts.staging.json');
 const PROJECT = 'rocklab-athletics-staging';
 const FS = `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/(default)/documents`;
 
 const s = (v) => ({ stringValue: v });
+
+/// Set once the manifest is validated; cleanup only names objects this run created.
+let cleanup = null;
+
+async function finishCleanup() {
+  if (!cleanup) return true;
+  return (await cleanup.finish()).ok;
+}
 const results = [];
 const note = (name, ok, detail) => {
   results.push({ name, ok, detail });
@@ -80,17 +90,26 @@ async function token(m, key) {
   return { idToken: b.idToken, uid: b.localId };
 }
 
-const upload = (m, t, name, ct = 'image/jpeg') =>
-  fetch(`https://firebasestorage.googleapis.com/v0/b/${m.bucket}/o?name=${encodeURIComponent(name)}&uploadType=media`, {
+/// One upload, tracked on success so this run deletes exactly this object again.
+const upload = async (m, t, name, ct = 'image/jpeg') => {
+  const r = await fetch(`https://firebasestorage.googleapis.com/v0/b/${m.bucket}/o?name=${encodeURIComponent(name)}&uploadType=media`, {
     method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Content-Type': ct }, body: 'x',
-  }).then((r) => r.status);
+  });
+  if (r.status === 200) {
+    const body = await r.json().catch(() => ({}));
+    cleanup?.claim(name, body.generation);
+  }
+  return r.status;
+};
 
 async function main() {
-  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest'); process.exit(2); }
+  if (!fs.existsSync(MANIFEST)) { console.log('NOT RUN: no staging manifest'); return 2; }
   const m = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
-  if (m.project !== PROJECT) { console.log(`REFUSED: manifest is for ${m.project}`); process.exit(2); }
+  if (m.project !== PROJECT) { console.log(`REFUSED: manifest is for ${m.project}`); return 2; }
+  const target = assertStagingManifest(m);
 
   const op = operator();
+  cleanup = new StorageCleanup({ bucket: target.bucket, token: op });
   const ad = await token(m, 'ad');
   const ad2 = await token(m, 'ad2');
   const coach = await token(m, 'coach');
@@ -165,7 +184,16 @@ async function main() {
 
   const failed = results.filter((x) => !x.ok);
   console.log(`\n${results.length - failed.length}/${results.length} manager cases behaved as required.`);
-  process.exit(failed.length ? 1 : 0);
+  return failed.length ? 1 : 0;
 }
 
-main().catch((e) => { console.error('manager harness error:', e.message); process.exit(1); });
+main()
+  .then(async (code) => {
+    const clean = await finishCleanup();
+    process.exitCode = clean ? code : (code || 1);
+  })
+  .catch(async (err) => {
+    console.error(`${err.name === 'UnsafeTargetError' ? 'REFUSED' : 'manager harness error'}: ${err.message}`);
+    const clean = await finishCleanup();
+    process.exit(clean ? (err.name === 'UnsafeTargetError' ? 2 : 1) : 1);
+  });
